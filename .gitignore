@@ -1,7 +1,10 @@
 # データベース（実行時に自動生成）
-gantt.db
+recipes.db
 *.sqlite
 *.sqlite3
+
+# アップロードした写真（実行時に保存）
+uploads/
 
 # Python
 __pycache__/
