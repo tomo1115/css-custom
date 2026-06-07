@@ -1,0 +1,17 @@
+# データベース（実行時に自動生成）
+gantt.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# OS / エディタ
+.DS_Store
+*.swp
+.idea/
+.vscode/
