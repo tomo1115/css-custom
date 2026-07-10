@@ -1,7 +1,10 @@
 # データベース（実行時に自動生成）
-gantt.db
+inspection.db
 *.sqlite
 *.sqlite3
+
+# 検査結果の取込用フォルダ（実行時に自動生成）
+inbox/
 
 # Python
 __pycache__/

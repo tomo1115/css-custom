@@ -3,95 +3,198 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ガントチャート</title>
+  <title>検査結果・ログ管理ツール</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
   <header class="toolbar">
-    <div class="brand">📊 ガントチャート</div>
-
-    <div class="tb-group">
-      <label class="tb-label">プロジェクト</label>
-      <select id="projectSelect"></select>
-      <button id="newProjectBtn" title="新規プロジェクト">＋</button>
-      <button id="renameProjectBtn" title="名前変更">✎</button>
-      <button id="deleteProjectBtn" title="削除">🗑</button>
-    </div>
-
-    <div class="tb-group">
-      <button id="addTaskBtn" class="primary">＋ タスク追加</button>
-      <button id="addMilestoneBtn">◆ マイルストーン</button>
-      <button id="indentBtn" title="子タスクにする">→</button>
-      <button id="outdentBtn" title="親タスクに戻す">←</button>
-    </div>
-
-    <div class="tb-group">
-      <label class="tb-label">表示</label>
-      <select id="scaleSelect">
-        <option value="day">日</option>
-        <option value="week">週</option>
-        <option value="month">月</option>
-      </select>
-      <button id="todayBtn">今日へ</button>
-    </div>
-
+    <div class="brand">🔎 検査結果・ログ管理ツール</div>
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="dashboard">ダッシュボード</button>
+      <button class="tab-btn" data-tab="devices">装置検索</button>
+      <button class="tab-btn" data-tab="alerts">アラート <span id="alertBadge" class="badge hidden">0</span></button>
+      <button class="tab-btn" data-tab="import">取込設定</button>
+      <button class="tab-btn" data-tab="logs">取込ログ</button>
+    </nav>
     <div class="tb-group right">
-      <button id="exportCsvBtn">CSV出力</button>
-      <button id="exportJsonBtn">JSON出力</button>
-      <button id="importBtn">JSON取込</button>
-      <input type="file" id="importFile" accept="application/json" hidden>
+      <button id="exportCsvBtn">検査記録CSV出力</button>
     </div>
   </header>
 
-  <div id="gantt" class="gantt">
-    <!-- 左：タスク表 / 右：チャート -->
-    <div class="grid-pane" id="gridPane">
-      <div class="grid-header" id="gridHeader">
-        <div class="col col-name">タスク名</div>
-        <div class="col col-assignee">担当</div>
-        <div class="col col-start">開始</div>
-        <div class="col col-end">終了</div>
-        <div class="col col-prog">進捗</div>
+  <main class="content">
+    <!-- ダッシュボード -->
+    <section id="tab-dashboard" class="tab-pane active">
+      <div class="stat-row">
+        <div class="stat-card"><div class="stat-label">登録装置数</div><div class="stat-value" id="stDevices">-</div></div>
+        <div class="stat-card"><div class="stat-label">本日の検査件数</div><div class="stat-value" id="stToday">-</div></div>
+        <div class="stat-card"><div class="stat-label">本日のNG件数</div><div class="stat-value ng" id="stTodayNg">-</div></div>
+        <div class="stat-card"><div class="stat-label">直近7日 NG率</div><div class="stat-value" id="stWeekRate">-</div></div>
+        <div class="stat-card"><div class="stat-label">未確認アラート</div><div class="stat-value ng" id="stAlerts">-</div></div>
       </div>
-      <div class="grid-body" id="gridBody"></div>
-    </div>
 
-    <div class="splitter" id="splitter"></div>
-
-    <div class="chart-pane" id="chartPane">
-      <div class="chart-header" id="chartHeader"></div>
-      <div class="chart-body" id="chartBody">
-        <svg id="depLayer" class="dep-layer"></svg>
-        <div id="barLayer" class="bar-layer"></div>
-        <div id="todayLine" class="today-line"></div>
+      <div class="card">
+        <h3>検査件数・NG率の推移（直近30日）</h3>
+        <div id="dailyChart" class="chart"></div>
       </div>
-    </div>
-  </div>
 
-  <!-- タスク編集モーダル -->
-  <div id="modal" class="modal hidden">
-    <div class="modal-card">
-      <h3 id="modalTitle">タスク編集</h3>
-      <div class="form-row"><label>タスク名</label><input id="f_name" type="text"></div>
-      <div class="form-row"><label>担当者</label><input id="f_assignee" type="text"></div>
+      <div class="card-row">
+        <div class="card">
+          <h3>未確認アラート</h3>
+          <table class="tbl" id="dashAlertsTbl">
+            <thead><tr><th>発生日時</th><th>シリアル番号</th><th>種別</th><th>内容</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <div class="empty-note" id="dashAlertsEmpty">未確認のアラートはありません</div>
+        </div>
+        <div class="card">
+          <h3>直近の取込</h3>
+          <table class="tbl" id="dashImportsTbl">
+            <thead><tr><th>日時</th><th>ファイル</th><th>件数</th><th>状態</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 装置検索 -->
+    <section id="tab-devices" class="tab-pane">
+      <div class="toolbar-inline">
+        <input id="deviceSearch" type="text" placeholder="シリアル番号・型式で検索">
+        <select id="deviceResultFilter">
+          <option value="">すべて</option>
+          <option value="OK">直近判定: OK</option>
+          <option value="NG">直近判定: NG</option>
+        </select>
+        <button id="deviceSearchBtn" class="primary">検索</button>
+      </div>
+      <div class="card-row">
+        <div class="card" id="deviceListCard">
+          <h3>装置一覧</h3>
+          <table class="tbl" id="deviceTbl">
+            <thead><tr><th>シリアル番号</th><th>型式</th><th>検査件数</th><th>直近判定</th><th>直近検査日時</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="card" id="deviceDetailCard">
+          <h3 id="deviceDetailTitle">装置を選択してください</h3>
+          <div id="deviceDetailBody"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- アラート -->
+    <section id="tab-alerts" class="tab-pane">
+      <div class="toolbar-inline">
+        <select id="alertFilter">
+          <option value="0">未確認のみ</option>
+          <option value="">すべて</option>
+        </select>
+      </div>
+      <div class="card">
+        <table class="tbl" id="alertTbl">
+          <thead><tr><th>発生日時</th><th>シリアル番号</th><th>種別</th><th>項目</th><th>内容</th><th>状態</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 取込設定 -->
+    <section id="tab-import" class="tab-pane">
+      <div class="card">
+        <h3>手動アップロード</h3>
+        <p class="hint">検査装置から出力されたCSV/テキストファイルを、対応するプロファイルを選んで取込みます。</p>
+        <div class="toolbar-inline">
+          <select id="uploadProfileSelect"></select>
+          <input type="file" id="uploadFile" accept=".csv,.txt">
+          <button id="uploadBtn" class="primary">取込む</button>
+        </div>
+        <div id="uploadResult"></div>
+      </div>
+
+      <div class="card">
+        <h3>自動取込（共有フォルダ監視）</h3>
+        <div id="watcherInfo" class="hint"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header-row">
+          <h3>取込プロファイル（列マッピング）</h3>
+          <button id="newProfileBtn" class="primary">＋ 新規プロファイル</button>
+        </div>
+        <table class="tbl" id="profileTbl">
+          <thead><tr><th>名前</th><th>ファイル名パターン</th><th>シリアル列</th><th>項目数</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 取込ログ -->
+    <section id="tab-logs" class="tab-pane">
+      <div class="card">
+        <table class="tbl" id="logTbl">
+          <thead><tr><th>日時</th><th>ファイル名</th><th>件数</th><th>OK</th><th>NG</th><th>状態</th><th>メッセージ</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- プロファイル編集モーダル -->
+  <div id="profileModal" class="modal hidden">
+    <div class="modal-card wide">
+      <h3 id="profileModalTitle">プロファイル編集</h3>
       <div class="form-row two">
-        <div><label>開始日</label><input id="f_start" type="date"></div>
-        <div><label>終了日</label><input id="f_end" type="date"></div>
+        <div><label>名前</label><input id="pf_name" type="text"></div>
+        <div><label>ファイル名パターン</label><input id="pf_filename_pattern" type="text" placeholder="*.csv"></div>
+      </div>
+      <div class="form-row"><label>説明</label><textarea id="pf_description" rows="2"></textarea></div>
+      <div class="form-row two">
+        <div><label>文字コード</label>
+          <select id="pf_encoding">
+            <option value="utf-8">utf-8</option>
+            <option value="utf-8-sig">utf-8-sig</option>
+            <option value="cp932">cp932 (Shift-JIS)</option>
+          </select>
+        </div>
+        <div><label>区切り文字</label>
+          <select id="pf_delimiter">
+            <option value=",">カンマ ( , )</option>
+            <option value="	">タブ</option>
+            <option value=";">セミコロン ( ; )</option>
+          </select>
+        </div>
       </div>
       <div class="form-row two">
-        <div><label>進捗 (<span id="f_prog_val">0</span>%)</label>
-          <input id="f_progress" type="range" min="0" max="100" step="5"></div>
-        <div><label>色</label><input id="f_color" type="color"></div>
+        <div><label>シリアル番号列名 *</label><input id="pf_serial_column" type="text" placeholder="例: シリアル番号"></div>
+        <div><label>型式列名</label><input id="pf_model_column" type="text" placeholder="例: 型式"></div>
       </div>
-      <div class="form-row"><label>先行タスク（依存）</label>
-        <select id="f_predecessor"><option value="">なし</option></select></div>
-      <div class="form-row"><label><input id="f_milestone" type="checkbox"> マイルストーン</label></div>
-      <div class="form-row"><label>メモ</label><textarea id="f_notes" rows="2"></textarea></div>
+      <div class="form-row two">
+        <div><label>検査日時列名</label><input id="pf_datetime_column" type="text" placeholder="例: 検査日時"></div>
+        <div><label>日時フォーマット</label><input id="pf_datetime_format" type="text" placeholder="%Y-%m-%d %H:%M:%S（空欄で自動判別）"></div>
+      </div>
+      <div class="form-row two">
+        <div><label>担当者列名</label><input id="pf_operator_column" type="text"></div>
+        <div><label>総合判定列名</label><input id="pf_overall_result_column" type="text" placeholder="空欄なら各項目から自動判定"></div>
+      </div>
+      <div class="form-row two">
+        <div><label>OK判定の文字列（カンマ区切り）</label><input id="pf_ok_values" type="text" placeholder="OK,合格,PASS"></div>
+        <div><label>NG判定の文字列（カンマ区切り）</label><input id="pf_ng_values" type="text" placeholder="NG,不合格,FAIL"></div>
+      </div>
+
+      <div class="form-row">
+        <label>検査項目マッピング</label>
+        <table class="tbl small" id="itemsTbl">
+          <thead><tr><th>CSV列名</th><th>項目名</th><th>単位</th><th>下限</th><th>上限</th><th>必須</th><th></th></tr></thead>
+          <tbody id="itemsTblBody"></tbody>
+        </table>
+        <button id="addItemRowBtn" type="button">＋ 項目を追加</button>
+      </div>
+
       <div class="modal-actions">
-        <button id="modalDelete" class="danger">削除</button>
+        <button id="profileDelete" class="danger">削除</button>
         <span class="spacer"></span>
-        <button id="modalCancel">キャンセル</button>
-        <button id="modalSave" class="primary">保存</button>
+        <button id="profileCancel">キャンセル</button>
+        <button id="profileSave" class="primary">保存</button>
       </div>
     </div>
   </div>

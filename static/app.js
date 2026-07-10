@@ -1,43 +1,27 @@
-/* ガントチャート フロントエンド */
+/* 検査結果・ログ管理ツール フロントエンド */
 "use strict";
 
-const SCALE = { day: 32, week: 14, month: 6 };
-const ROW_H = 34;
-const BAR_H = 20;
-const DOW = ["日", "月", "火", "水", "木", "金", "土"];
-
 const state = {
-  projectId: null,
-  projects: [],
-  tasks: [],
-  holidays: {},
-  scale: "day",
-  dayWidth: SCALE.day,
-  rangeStart: null, // Date
-  rangeEnd: null,
-  flat: [],         // 表示順に並べたタスク（depth付き）
-  byId: {},
-  selectedId: null,
-  editingId: null,
+  tab: "dashboard",
+  profiles: [],
+  selectedDeviceId: null,
+  editingProfileId: null,
 };
-
-/* ------------------------- 日付ユーティリティ ------------------------- */
-const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-const parse = (s) => { if (!s) return null; const [y, m, d] = s.slice(0, 10).split("-").map(Number); return new Date(y, m - 1, d); };
-const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
-const dayDiff = (a, b) => Math.round((a - b) / 86400000);
-const isWeekend = (d) => d.getDay() === 0 || d.getDay() === 6;
-const toShort = (s) => (s ? s.slice(5).replace("-", "/") : "");
 
 /* ------------------------- API ------------------------- */
 const api = {
-  async get(url) { const r = await fetch(url); return r.json(); },
+  async get(url) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    return r.json();
+  },
   async send(method, url, body) {
     const r = await fetch(url, {
       method,
       headers: { "Content-Type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
     });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
     return r.json();
   },
 };
@@ -47,645 +31,431 @@ function toast(msg) {
   t.textContent = msg;
   t.classList.remove("hidden");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.add("hidden"), 1800);
+  toast._t = setTimeout(() => t.classList.add("hidden"), 2400);
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function resultBadge(v) {
+  if (v === "OK") return '<span class="result-ok">OK</span>';
+  if (v === "NG") return '<span class="result-ng">NG</span>';
+  return "-";
+}
+
+/* ------------------------- タブ切替 ------------------------- */
+function bindTabs() {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+}
+
+async function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+  if (tab === "dashboard") await loadDashboard();
+  else if (tab === "devices") await loadDevices();
+  else if (tab === "alerts") await loadAlerts();
+  else if (tab === "import") await loadImportTab();
+  else if (tab === "logs") await loadLogs();
+}
+
+/* ------------------------- ダッシュボード ------------------------- */
+async function loadDashboard() {
+  const d = await api.get("/api/dashboard");
+  document.getElementById("stDevices").textContent = d.device_count;
+  document.getElementById("stToday").textContent = d.today_total;
+  document.getElementById("stTodayNg").textContent = d.today_ng;
+  document.getElementById("stWeekRate").textContent = d.week_ng_rate + "%";
+  document.getElementById("stAlerts").textContent = d.unacked_alert_count;
+
+  updateAlertBadge(d.unacked_alert_count);
+  renderDailyChart(d.daily);
+  renderDashAlerts(d.recent_alerts);
+  renderDashImports(d.recent_imports);
+}
+
+function updateAlertBadge(count) {
+  const badge = document.getElementById("alertBadge");
+  badge.textContent = count;
+  badge.classList.toggle("hidden", !count);
+}
+
+function renderDailyChart(daily) {
+  const el = document.getElementById("dailyChart");
+  el.innerHTML = "";
+  if (!daily.length) {
+    el.innerHTML = '<div class="empty-note">データがありません</div>';
+    return;
+  }
+  const max = Math.max(1, ...daily.map((d) => d.total));
+  for (const d of daily) {
+    const wrap = document.createElement("div");
+    wrap.className = "chart-bar-wrap";
+    const bar = document.createElement("div");
+    bar.className = "chart-bar";
+    const h = Math.round((d.total / max) * 100);
+    bar.style.height = h + "px";
+    bar.title = `${d.date}: ${d.total}件 (NG ${d.ng}件)`;
+    if (d.total > 0 && d.ng > 0) {
+      const ngPart = document.createElement("div");
+      ngPart.className = "ng-part";
+      ngPart.style.height = Math.round((d.ng / d.total) * h) + "px";
+      bar.appendChild(ngPart);
+    }
+    wrap.appendChild(bar);
+    const label = document.createElement("div");
+    label.className = "day-label";
+    label.textContent = d.date.slice(5);
+    wrap.appendChild(label);
+    el.appendChild(wrap);
+  }
+}
+
+function renderDashAlerts(alerts) {
+  const tbody = document.querySelector("#dashAlertsTbl tbody");
+  tbody.innerHTML = "";
+  document.getElementById("dashAlertsEmpty").classList.toggle("hidden", alerts.length > 0);
+  for (const a of alerts) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${escapeHtml(a.created_at)}</td>
+      <td>${escapeHtml(a.serial_number || "-")}</td>
+      <td>${alertTypeLabel(a.alert_type)}</td>
+      <td>${escapeHtml(a.message)}</td>
+      <td><button data-ack="${a.id}">確認</button></td>`;
+    tbody.appendChild(tr);
+  }
+  tbody.querySelectorAll("[data-ack]").forEach((btn) => {
+    btn.onclick = async () => {
+      await api.send("PUT", `/api/alerts/${btn.dataset.ack}/ack`, {});
+      await loadDashboard();
+      toast("確認済みにしました");
+    };
+  });
+}
+
+function renderDashImports(logs) {
+  const tbody = document.querySelector("#dashImportsTbl tbody");
+  tbody.innerHTML = logs.map((l) => `
+    <tr>
+      <td>${escapeHtml(l.imported_at)}</td>
+      <td>${escapeHtml(l.filename)}</td>
+      <td>${l.row_count}</td>
+      <td>${l.status === "ok" ? "成功" : `<span class="result-ng">失敗</span>`}</td>
+    </tr>`).join("") || '<tr><td colspan="4" class="empty-note">取込履歴はありません</td></tr>';
+}
+
+function alertTypeLabel(t) {
+  if (t === "threshold") return "しきい値超過";
+  if (t === "missing_item") return "検査漏れ";
+  return escapeHtml(t);
+}
+
+/* ------------------------- 装置検索 ------------------------- */
+async function loadDevices() {
+  const q = document.getElementById("deviceSearch").value.trim();
+  const result = document.getElementById("deviceResultFilter").value;
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (result) params.set("result", result);
+  const devices = await api.get("/api/devices?" + params.toString());
+  const tbody = document.querySelector("#deviceTbl tbody");
+  tbody.innerHTML = devices.map((d) => `
+    <tr class="clickable" data-id="${d.id}">
+      <td>${escapeHtml(d.serial_number)}</td>
+      <td>${escapeHtml(d.model)}</td>
+      <td>${d.run_count}</td>
+      <td>${resultBadge(d.last_result)}</td>
+      <td>${escapeHtml(d.last_inspected_at || "-")}</td>
+    </tr>`).join("") || '<tr><td colspan="5" class="empty-note">該当する装置がありません</td></tr>';
+  tbody.querySelectorAll("tr[data-id]").forEach((tr) => {
+    tr.onclick = () => openDeviceDetail(Number(tr.dataset.id));
+  });
+}
+
+async function openDeviceDetail(deviceId) {
+  state.selectedDeviceId = deviceId;
+  const { device, runs } = await api.get(`/api/devices/${deviceId}`);
+  document.getElementById("deviceDetailTitle").textContent =
+    `${device.serial_number}（${device.model || "型式不明"}）`;
+  const body = document.getElementById("deviceDetailBody");
+  if (!runs.length) {
+    body.innerHTML = '<div class="empty-note">検査履歴がありません</div>';
+    return;
+  }
+  body.innerHTML = runs.map((r, i) => `
+    <div class="run-block" style="margin-bottom:10px;border:1px solid var(--c-border);border-radius:8px;padding:8px 10px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong>${escapeHtml(r.performed_at)}</strong>
+        <span>${resultBadge(r.overall_result)}</span>
+      </div>
+      <div class="hint" style="margin:4px 0;">担当: ${escapeHtml(r.operator || "-")} / 取込元: ${escapeHtml(r.source_file)}</div>
+      ${r.items.length ? `
+      <table class="tbl small">
+        <thead><tr><th>項目</th><th>測定値</th><th>単位</th><th>規格</th><th>判定</th></tr></thead>
+        <tbody>
+          ${r.items.map((it) => `
+            <tr>
+              <td>${escapeHtml(it.item_name)}</td>
+              <td>${escapeHtml(it.measured_value)}</td>
+              <td>${escapeHtml(it.unit)}</td>
+              <td>${it.lower_limit ?? ""}${it.lower_limit != null || it.upper_limit != null ? " ~ " : ""}${it.upper_limit ?? ""}</td>
+              <td>${resultBadge(it.judgement)}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>` : '<div class="hint">個別項目データはありません</div>'}
+    </div>`).join("");
+}
+
+/* ------------------------- アラート ------------------------- */
+async function loadAlerts() {
+  const ack = document.getElementById("alertFilter").value;
+  const params = new URLSearchParams();
+  if (ack !== "") params.set("ack", ack);
+  const alerts = await api.get("/api/alerts?" + params.toString());
+  const tbody = document.querySelector("#alertTbl tbody");
+  tbody.innerHTML = alerts.map((a) => `
+    <tr>
+      <td>${escapeHtml(a.created_at)}</td>
+      <td>${escapeHtml(a.serial_number || "-")}</td>
+      <td>${alertTypeLabel(a.alert_type)}</td>
+      <td>${escapeHtml(a.item_name)}</td>
+      <td>${escapeHtml(a.message)}</td>
+      <td>${a.acknowledged ? "確認済み" : '<span class="result-ng">未確認</span>'}</td>
+      <td>${a.acknowledged ? "" : `<button data-ack="${a.id}">確認</button>`}</td>
+    </tr>`).join("") || '<tr><td colspan="7" class="empty-note">アラートはありません</td></tr>';
+  tbody.querySelectorAll("[data-ack]").forEach((btn) => {
+    btn.onclick = async () => {
+      await api.send("PUT", `/api/alerts/${btn.dataset.ack}/ack`, {});
+      await loadAlerts();
+      toast("確認済みにしました");
+    };
+  });
+}
+
+/* ------------------------- 取込設定 ------------------------- */
+async function loadImportTab() {
+  await loadProfiles();
+  const w = await api.get("/api/watcher/status");
+  document.getElementById("watcherInfo").innerHTML = `
+    監視フォルダ: <code>${escapeHtml(w.watch_dir)}</code>（${w.interval_seconds}秒間隔で自動スキャン）<br>
+    状態: ${w.running ? "稼働中" : "停止中"}<br>
+    ここにCSV/テキストファイルを置くと、ファイル名パターンに一致するプロファイルで自動取込されます。
+    取込済みファイルは <code>processed/</code>、失敗したファイルは <code>error/</code> フォルダへ移動します。`;
+}
+
+async function loadProfiles() {
+  state.profiles = await api.get("/api/profiles");
+  const tbody = document.querySelector("#profileTbl tbody");
+  tbody.innerHTML = state.profiles.map((p) => `
+    <tr class="clickable" data-id="${p.id}">
+      <td>${escapeHtml(p.name)}</td>
+      <td>${escapeHtml(p.filename_pattern)}</td>
+      <td>${escapeHtml(p.serial_column)}</td>
+      <td>${p.items.length}</td>
+      <td></td>
+    </tr>`).join("") || '<tr><td colspan="5" class="empty-note">プロファイルがありません</td></tr>';
+  tbody.querySelectorAll("tr[data-id]").forEach((tr) => {
+    tr.onclick = () => openProfileModal(Number(tr.dataset.id));
+  });
+
+  const sel = document.getElementById("uploadProfileSelect");
+  sel.innerHTML = state.profiles.map((p) => `<option value="${p.id}">${escapeHtml(p.name)}</option>`).join("");
+}
+
+function itemRowHtml(item) {
+  item = item || { column: "", item_name: "", unit: "", lower: "", upper: "", required: false };
+  return `
+    <tr>
+      <td><input type="text" class="it-column" value="${escapeHtml(item.column)}"></td>
+      <td><input type="text" class="it-name" value="${escapeHtml(item.item_name)}"></td>
+      <td><input type="text" class="it-unit" value="${escapeHtml(item.unit)}"></td>
+      <td><input type="number" step="any" class="it-lower" value="${item.lower ?? ""}"></td>
+      <td><input type="number" step="any" class="it-upper" value="${item.upper ?? ""}"></td>
+      <td style="text-align:center"><input type="checkbox" class="it-required" ${item.required ? "checked" : ""}></td>
+      <td><button type="button" class="it-remove">×</button></td>
+    </tr>`;
+}
+
+function bindItemRow(tr) {
+  tr.querySelector(".it-remove").onclick = () => tr.remove();
+}
+
+function openProfileModal(id) {
+  state.editingProfileId = id || null;
+  const p = id ? state.profiles.find((x) => x.id === id) : null;
+  document.getElementById("profileModalTitle").textContent = id ? "プロファイル編集" : "新規プロファイル";
+  document.getElementById("pf_name").value = p ? p.name : "";
+  document.getElementById("pf_description").value = p ? p.description : "";
+  document.getElementById("pf_filename_pattern").value = p ? p.filename_pattern : "*.csv";
+  document.getElementById("pf_encoding").value = p ? p.encoding : "utf-8";
+  document.getElementById("pf_delimiter").value = p ? p.delimiter : ",";
+  document.getElementById("pf_serial_column").value = p ? p.serial_column : "";
+  document.getElementById("pf_model_column").value = p ? p.model_column : "";
+  document.getElementById("pf_datetime_column").value = p ? p.datetime_column : "";
+  document.getElementById("pf_datetime_format").value = p ? p.datetime_format : "";
+  document.getElementById("pf_operator_column").value = p ? p.operator_column : "";
+  document.getElementById("pf_overall_result_column").value = p ? p.overall_result_column : "";
+  document.getElementById("pf_ok_values").value = p ? p.ok_values : "OK,合格,PASS";
+  document.getElementById("pf_ng_values").value = p ? p.ng_values : "NG,不合格,FAIL";
+
+  const body = document.getElementById("itemsTblBody");
+  body.innerHTML = "";
+  const items = p ? p.items : [];
+  if (items.length === 0) {
+    body.insertAdjacentHTML("beforeend", itemRowHtml());
+  } else {
+    for (const it of items) body.insertAdjacentHTML("beforeend", itemRowHtml(it));
+  }
+  body.querySelectorAll("tr").forEach(bindItemRow);
+
+  document.getElementById("profileDelete").style.display = id ? "" : "none";
+  document.getElementById("profileModal").classList.remove("hidden");
+}
+
+function closeProfileModal() {
+  document.getElementById("profileModal").classList.add("hidden");
+  state.editingProfileId = null;
+}
+
+function collectItems() {
+  const rows = document.querySelectorAll("#itemsTblBody tr");
+  const items = [];
+  for (const row of rows) {
+    const column = row.querySelector(".it-column").value.trim();
+    if (!column) continue;
+    const lowerRaw = row.querySelector(".it-lower").value;
+    const upperRaw = row.querySelector(".it-upper").value;
+    items.push({
+      column,
+      item_name: row.querySelector(".it-name").value.trim() || column,
+      unit: row.querySelector(".it-unit").value.trim(),
+      lower: lowerRaw === "" ? null : Number(lowerRaw),
+      upper: upperRaw === "" ? null : Number(upperRaw),
+      required: row.querySelector(".it-required").checked,
+    });
+  }
+  return items;
+}
+
+async function saveProfile() {
+  const body = {
+    name: document.getElementById("pf_name").value.trim(),
+    description: document.getElementById("pf_description").value.trim(),
+    filename_pattern: document.getElementById("pf_filename_pattern").value.trim() || "*.csv",
+    encoding: document.getElementById("pf_encoding").value,
+    delimiter: document.getElementById("pf_delimiter").value,
+    serial_column: document.getElementById("pf_serial_column").value.trim(),
+    model_column: document.getElementById("pf_model_column").value.trim(),
+    datetime_column: document.getElementById("pf_datetime_column").value.trim(),
+    datetime_format: document.getElementById("pf_datetime_format").value.trim(),
+    operator_column: document.getElementById("pf_operator_column").value.trim(),
+    overall_result_column: document.getElementById("pf_overall_result_column").value.trim(),
+    ok_values: document.getElementById("pf_ok_values").value.trim() || "OK,合格,PASS",
+    ng_values: document.getElementById("pf_ng_values").value.trim() || "NG,不合格,FAIL",
+    items: collectItems(),
+  };
+  if (!body.name || !body.serial_column) {
+    toast("名前とシリアル番号列名は必須です");
+    return;
+  }
+  if (state.editingProfileId) {
+    await api.send("PUT", `/api/profiles/${state.editingProfileId}`, body);
+  } else {
+    await api.send("POST", "/api/profiles", body);
+  }
+  closeProfileModal();
+  await loadProfiles();
+  toast("保存しました");
+}
+
+async function deleteProfile() {
+  if (!state.editingProfileId) return;
+  if (!confirm("このプロファイルを削除しますか？")) return;
+  await api.send("DELETE", `/api/profiles/${state.editingProfileId}`, {});
+  closeProfileModal();
+  await loadProfiles();
+  toast("削除しました");
+}
+
+function bindProfileModal() {
+  document.getElementById("newProfileBtn").onclick = () => openProfileModal(null);
+  document.getElementById("profileCancel").onclick = closeProfileModal;
+  document.getElementById("profileSave").onclick = saveProfile;
+  document.getElementById("profileDelete").onclick = deleteProfile;
+  document.getElementById("addItemRowBtn").onclick = () => {
+    const body = document.getElementById("itemsTblBody");
+    body.insertAdjacentHTML("beforeend", itemRowHtml());
+    bindItemRow(body.lastElementChild);
+  };
+  document.getElementById("profileModal").addEventListener("click", (e) => {
+    if (e.target.id === "profileModal") closeProfileModal();
+  });
+}
+
+async function doUpload() {
+  const profileId = document.getElementById("uploadProfileSelect").value;
+  const fileInput = document.getElementById("uploadFile");
+  const resultEl = document.getElementById("uploadResult");
+  if (!profileId) { toast("プロファイルを選択してください"); return; }
+  if (!fileInput.files[0]) { toast("ファイルを選択してください"); return; }
+
+  const form = new FormData();
+  form.append("profile_id", profileId);
+  form.append("file", fileInput.files[0]);
+  resultEl.innerHTML = '<div class="hint">取込中...</div>';
+  try {
+    const r = await fetch("/api/import/upload", { method: "POST", body: form });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || "取込に失敗しました");
+    resultEl.innerHTML = `<div class="hint">取込完了: ${data.row_count}件（OK ${data.ok_count} / NG ${data.ng_count}、アラート ${data.alert_count}件）</div>`;
+    fileInput.value = "";
+    toast("取込みました");
+  } catch (e) {
+    resultEl.innerHTML = `<div class="hint result-ng">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+/* ------------------------- 取込ログ ------------------------- */
+async function loadLogs() {
+  const logs = await api.get("/api/import/logs");
+  const tbody = document.querySelector("#logTbl tbody");
+  tbody.innerHTML = logs.map((l) => `
+    <tr>
+      <td>${escapeHtml(l.imported_at)}</td>
+      <td>${escapeHtml(l.filename)}</td>
+      <td>${l.row_count}</td>
+      <td>${l.ok_count}</td>
+      <td>${l.ng_count}</td>
+      <td>${l.status === "ok" ? "成功" : '<span class="result-ng">失敗</span>'}</td>
+      <td>${escapeHtml(l.message)}</td>
+    </tr>`).join("") || '<tr><td colspan="7" class="empty-note">取込履歴はありません</td></tr>';
 }
 
 /* ------------------------- 初期化 ------------------------- */
+function bindStatic() {
+  document.getElementById("deviceSearchBtn").onclick = loadDevices;
+  document.getElementById("deviceSearch").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") loadDevices();
+  });
+  document.getElementById("deviceResultFilter").onchange = loadDevices;
+  document.getElementById("alertFilter").onchange = loadAlerts;
+  document.getElementById("uploadBtn").onclick = doUpload;
+  document.getElementById("exportCsvBtn").onclick = () => (window.location = "/api/export/runs.csv");
+}
+
 async function boot() {
-  bindToolbar();
-  bindModal();
-  bindSplitter();
-  bindScrollSync();
-  state.projects = await api.get("/api/projects");
-  if (state.projects.length === 0) {
-    const p = await api.send("POST", "/api/projects", { name: "新規プロジェクト" });
-    state.projects = [p];
-  }
-  fillProjectSelect();
-  state.projectId = state.projects[0].id;
-  await loadProject();
-}
-
-function fillProjectSelect() {
-  const sel = document.getElementById("projectSelect");
-  sel.innerHTML = "";
-  for (const p of state.projects) {
-    const o = document.createElement("option");
-    o.value = p.id; o.textContent = p.name;
-    sel.appendChild(o);
-  }
-  if (state.projectId) sel.value = state.projectId;
-}
-
-async function loadProject() {
-  state.tasks = await api.get(`/api/projects/${state.projectId}/tasks`);
-  computeRange();
-  state.holidays = await api.get(
-    `/api/holidays?project_id=${state.projectId}&start=${fmt(state.rangeStart)}&end=${fmt(state.rangeEnd)}`
-  );
-  render();
-}
-
-/* ------------------------- ツリー構築 ------------------------- */
-function buildTree() {
-  state.byId = {};
-  for (const t of state.tasks) { t.children = []; state.byId[t.id] = t; }
-  const roots = [];
-  for (const t of state.tasks) {
-    if (t.parent_id && state.byId[t.parent_id]) state.byId[t.parent_id].children.push(t);
-    else roots.push(t);
-  }
-  const sortRec = (arr) => { arr.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id); arr.forEach((c) => sortRec(c.children)); };
-  sortRec(roots);
-
-  const flat = [];
-  const walk = (arr, depth) => {
-    for (const t of arr) {
-      t.depth = depth;
-      t.hasChildren = t.children.length > 0;
-      flat.push(t);
-      if (t.hasChildren && !t.collapsed) walk(t.children, depth + 1);
-    }
-  };
-  walk(roots, 0);
-  state.flat = flat;
-}
-
-// 親（サマリー）タスクの期間と進捗を子から算出
-function rollup(t) {
-  if (!t.hasChildren) {
-    return { start: parse(t.start_date), end: parse(t.end_date), prog: t.progress, dur: leafDuration(t) };
-  }
-  let start = null, end = null, totDur = 0, totProg = 0;
-  for (const c of t.children) {
-    const r = rollup(c);
-    if (r.start && (!start || r.start < start)) start = r.start;
-    if (r.end && (!end || r.end > end)) end = r.end;
-    totDur += r.dur;
-    totProg += r.prog * r.dur;
-  }
-  return { start, end, prog: totDur ? Math.round(totProg / totDur) : 0, dur: totDur };
-}
-function leafDuration(t) {
-  const s = parse(t.start_date), e = parse(t.end_date);
-  if (!s || !e) return 1;
-  return Math.max(1, dayDiff(e, s) + 1);
-}
-
-/* ------------------------- 期間計算 ------------------------- */
-function computeRange() {
-  let min = null, max = null;
-  for (const t of state.tasks) {
-    const s = parse(t.start_date), e = parse(t.end_date);
-    if (s && (!min || s < min)) min = s;
-    if (e && (!max || e > max)) max = e;
-  }
-  const today = new Date(); today.setHours(0, 0, 0, 0);
-  if (!min) min = today;
-  if (!max) max = addDays(today, 30);
-  if (today < min) min = today;
-  if (today > max) max = today;
-  state.rangeStart = addDays(min, -7);
-  state.rangeEnd = addDays(max, 14);
-}
-
-/* ------------------------- 描画 ------------------------- */
-function render() {
-  buildTree();
-  state.dayWidth = SCALE[state.scale];
-  document.documentElement.style.setProperty("--day-w", state.dayWidth + "px");
-  renderGrid();
-  renderTimeline();
-  renderBars();
-  renderToday();
-  positionAfterLayout();
-}
-
-function ensureInner(host, cls) {
-  let inner = host.querySelector("." + cls);
-  if (!inner) { inner = document.createElement("div"); inner.className = cls; host.appendChild(inner); }
-  return inner;
-}
-
-function renderGrid() {
-  const body = document.getElementById("gridBody");
-  const rows = ensureInner(body, "grid-rows");
-  rows.innerHTML = "";
-  for (const t of state.flat) {
-    const r = rollup(t);
-    const row = document.createElement("div");
-    row.className = "grid-row" + (t.id === state.selectedId ? " selected" : "");
-    row.dataset.id = t.id;
-    row.draggable = true;
-
-    const indent = "&nbsp;".repeat(t.depth * 2);
-    const twisty = t.hasChildren
-      ? `<span class="twisty" data-twisty="${t.id}">${t.collapsed ? "▶" : "▼"}</span>`
-      : `<span class="twisty"></span>`;
-    const msIco = t.is_milestone ? `<span class="ms-ico">◆</span>` : "";
-    row.innerHTML = `
-      <div class="cell cell-name">${indent}${twisty}${msIco}<span class="drag-handle">⋮⋮</span>${escapeHtml(t.name)}</div>
-      <div class="cell cell-assignee">${escapeHtml(t.assignee || "")}</div>
-      <div class="cell cell-start">${toShort(t.is_milestone ? t.start_date : (r.start && fmt(r.start)))}</div>
-      <div class="cell cell-end">${t.is_milestone ? "" : toShort(r.end && fmt(r.end))}</div>
-      <div class="cell cell-prog">${t.is_milestone ? "" : r.prog + "%"}</div>`;
-    rows.appendChild(row);
-  }
-  bindGridEvents(rows);
-}
-
-function renderTimeline() {
-  const head = document.getElementById("chartHeader");
-  const inner = ensureInner(head, "tl-inner");
-  inner.innerHTML = "";
-  const total = dayDiff(state.rangeEnd, state.rangeStart) + 1;
-  const dw = state.dayWidth;
-
-  // 月行
-  const months = document.createElement("div");
-  months.className = "tl-months";
-  let i = 0;
-  while (i < total) {
-    const d = addDays(state.rangeStart, i);
-    let span = 0;
-    while (i + span < total && addDays(state.rangeStart, i + span).getMonth() === d.getMonth()) span++;
-    const m = document.createElement("div");
-    m.className = "tl-month";
-    m.style.width = span * dw + "px";
-    m.textContent = `${d.getFullYear()}年${d.getMonth() + 1}月`;
-    months.appendChild(m);
-    i += span;
-  }
-  inner.appendChild(months);
-
-  // 日行
-  const days = document.createElement("div");
-  days.className = "tl-days";
-  for (let k = 0; k < total; k++) {
-    const d = addDays(state.rangeStart, k);
-    const hol = state.holidays[fmt(d)];
-    const cell = document.createElement("div");
-    cell.className = "tl-day" + (hol ? " holiday" : isWeekend(d) ? " weekend" : "");
-    cell.title = hol || "";
-    if (state.scale === "month") {
-      cell.innerHTML = d.getDate() === 1 || d.getDate() % 10 === 0 ? `<span>${d.getDate()}</span>` : "";
-    } else if (state.scale === "week") {
-      cell.innerHTML = `<span>${d.getDate()}</span>`;
-    } else {
-      cell.innerHTML = `<span>${d.getDate()}</span><span class="dow">${DOW[d.getDay()]}</span>`;
-    }
-    days.appendChild(cell);
-  }
-  inner.appendChild(days);
-  inner.style.width = total * dw + "px";
-}
-
-function renderBars() {
-  const layer = document.getElementById("barLayer");
-  layer.innerHTML = "";
-  const total = dayDiff(state.rangeEnd, state.rangeStart) + 1;
-  const dw = state.dayWidth;
-  layer.style.width = total * dw + "px";
-  layer.style.height = state.flat.length * ROW_H + "px";
-
-  // 縦の日付グリッド（土日祝の塗り）
-  for (let k = 0; k < total; k++) {
-    const d = addDays(state.rangeStart, k);
-    const hol = state.holidays[fmt(d)];
-    if (hol || isWeekend(d)) {
-      const col = document.createElement("div");
-      col.className = "day-col " + (hol ? "grid-col-holiday" : "grid-col-weekend");
-      col.style.left = k * dw + "px";
-      col.style.width = dw + "px";
-      layer.appendChild(col);
-    }
-  }
-
-  // 行の背景 & バー
-  state.flat.forEach((t, idx) => {
-    const rowBg = document.createElement("div");
-    rowBg.className = "chart-grid-row" + (t.id === state.selectedId ? " selected" : "");
-    rowBg.style.top = idx * ROW_H + "px";
-    layer.appendChild(rowBg);
-
-    const r = rollup(t);
-    const top = idx * ROW_H + (ROW_H - BAR_H) / 2;
-
-    if (t.is_milestone) {
-      const s = parse(t.start_date);
-      if (!s) return;
-      const x = dayDiff(s, state.rangeStart) * dw + dw / 2 - 8;
-      const ms = document.createElement("div");
-      ms.className = "milestone";
-      ms.style.left = x + "px";
-      ms.style.top = idx * ROW_H + (ROW_H - 16) / 2 + "px";
-      ms.dataset.id = t.id;
-      ms.title = `${t.name} (${toShort(t.start_date)})`;
-      layer.appendChild(ms);
-      return;
-    }
-
-    if (!r.start || !r.end) return;
-    const x = dayDiff(r.start, state.rangeStart) * dw;
-    const w = (dayDiff(r.end, r.start) + 1) * dw;
-    const bar = document.createElement("div");
-    bar.className = "bar" + (t.hasChildren ? " summary" : "");
-    bar.style.left = x + "px";
-    bar.style.width = Math.max(4, w) + "px";
-    bar.style.top = (t.hasChildren ? idx * ROW_H + (ROW_H - 12) / 2 : top) + "px";
-    bar.style.background = t.color;
-    bar.dataset.id = t.id;
-    bar.title = `${t.name}\n${toShort(fmt(r.start))} 〜 ${toShort(fmt(r.end))} / ${r.prog}%`;
-    if (!t.hasChildren) {
-      bar.innerHTML =
-        `<div class="fill" style="width:${r.prog}%"></div>` +
-        `<span class="bar-label">${escapeHtml(t.name)} ${r.prog}%</span>` +
-        `<div class="resize left"></div><div class="resize right"></div>`;
-    }
-    layer.appendChild(bar);
-  });
-
-  bindBarEvents(layer);
-}
-
-function renderToday() {
-  const line = document.getElementById("todayLine");
-  const today = new Date(); today.setHours(0, 0, 0, 0);
-  if (today < state.rangeStart || today > state.rangeEnd) { line.style.display = "none"; return; }
-  line.style.display = "block";
-  line.style.left = (dayDiff(today, state.rangeStart) * state.dayWidth + state.dayWidth / 2) + "px";
-  line.style.height = state.flat.length * ROW_H + "px";
-}
-
-// 依存（先行→後続）の矢印
-function positionAfterLayout() {
-  const svg = document.getElementById("depLayer");
-  svg.innerHTML = "";
-  const dw = state.dayWidth;
-  const idxOf = {};
-  state.flat.forEach((t, i) => (idxOf[t.id] = i));
-  svg.style.height = state.flat.length * ROW_H + "px";
-  const total = dayDiff(state.rangeEnd, state.rangeStart) + 1;
-  svg.style.width = total * dw + "px";
-
-  for (const t of state.flat) {
-    if (!t.predecessor_id || idxOf[t.predecessor_id] === undefined) continue;
-    const pre = state.byId[t.predecessor_id];
-    const rp = rollup(pre), rt = rollup(t);
-    if (!rp.end || !rt.start) continue;
-    const x1 = (dayDiff(rp.end, state.rangeStart) + 1) * dw;
-    const y1 = idxOf[pre.id] * ROW_H + ROW_H / 2;
-    const x2 = dayDiff(rt.start, state.rangeStart) * dw;
-    const y2 = idxOf[t.id] * ROW_H + ROW_H / 2;
-    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    const midX = Math.max(x1 + 10, x2 - 10);
-    p.setAttribute("d", `M${x1},${y1} H${midX} V${y2} H${x2}`);
-    p.setAttribute("marker-end", "url(#arrow)");
-    svg.appendChild(p);
-  }
-  if (!svg.querySelector("defs")) {
-    const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
-    defs.innerHTML =
-      `<marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
-         <path d="M0,0 L6,3 L0,6 Z" fill="#94a3b8" stroke="none"/></marker>`;
-    svg.appendChild(defs);
-  }
-}
-
-/* ------------------------- バーのドラッグ（移動・リサイズ） ------------------------- */
-function bindBarEvents(layer) {
-  layer.querySelectorAll(".bar:not(.summary), .milestone").forEach((el) => {
-    el.addEventListener("mousedown", (e) => startBarDrag(e, el));
-    el.addEventListener("dblclick", () => openModal(Number(el.dataset.id)));
-  });
-}
-
-function startBarDrag(e, el) {
-  e.preventDefault();
-  const id = Number(el.dataset.id);
-  const t = state.byId[id];
-  const dw = state.dayWidth;
-  const isMs = el.classList.contains("milestone");
-  const mode = e.target.classList.contains("resize")
-    ? (e.target.classList.contains("left") ? "resize-l" : "resize-r")
-    : "move";
-  const startX = e.clientX;
-  const origStart = parse(t.start_date);
-  const origEnd = parse(t.end_date);
-  let deltaDays = 0;
-
-  const onMove = (ev) => {
-    deltaDays = Math.round((ev.clientX - startX) / dw);
-    let ns = origStart, ne = origEnd;
-    if (mode === "move") { ns = addDays(origStart, deltaDays); ne = isMs ? ns : addDays(origEnd, deltaDays); }
-    else if (mode === "resize-l") { ns = addDays(origStart, deltaDays); if (ns > origEnd) ns = origEnd; }
-    else { ne = addDays(origEnd, deltaDays); if (ne < origStart) ne = origStart; }
-    // 仮表示
-    if (isMs) {
-      el.style.left = dayDiff(ns, state.rangeStart) * dw + dw / 2 - 8 + "px";
-    } else {
-      el.style.left = dayDiff(ns, state.rangeStart) * dw + "px";
-      el.style.width = Math.max(4, (dayDiff(ne, ns) + 1) * dw) + "px";
-    }
-    t._tmpStart = ns; t._tmpEnd = ne;
-  };
-
-  const onUp = async () => {
-    document.removeEventListener("mousemove", onMove);
-    document.removeEventListener("mouseup", onUp);
-    if (t._tmpStart) {
-      t.start_date = fmt(t._tmpStart);
-      t.end_date = fmt(isMs ? t._tmpStart : t._tmpEnd);
-      delete t._tmpStart; delete t._tmpEnd;
-      await api.send("PUT", `/api/tasks/${id}`, { start_date: t.start_date, end_date: t.end_date });
-      await loadProject();
-    }
-  };
-  document.addEventListener("mousemove", onMove);
-  document.addEventListener("mouseup", onUp);
-}
-
-/* ------------------------- グリッドの操作（選択・並び替え・折りたたみ） ------------------------- */
-function bindGridEvents(rows) {
-  rows.querySelectorAll(".grid-row").forEach((row) => {
-    const id = Number(row.dataset.id);
-    row.addEventListener("click", (e) => {
-      if (e.target.dataset.twisty) { toggleCollapse(Number(e.target.dataset.twisty)); return; }
-      selectTask(id);
-    });
-    row.addEventListener("dblclick", () => openModal(id));
-
-    row.addEventListener("dragstart", (e) => {
-      row.classList.add("dragging");
-      e.dataTransfer.setData("text/plain", id);
-    });
-    row.addEventListener("dragend", () => row.classList.remove("dragging"));
-    row.addEventListener("dragover", (e) => { e.preventDefault(); row.classList.add("drop-target"); });
-    row.addEventListener("dragleave", () => row.classList.remove("drop-target"));
-    row.addEventListener("drop", (e) => {
-      e.preventDefault();
-      row.classList.remove("drop-target");
-      const dragId = Number(e.dataTransfer.getData("text/plain"));
-      if (dragId !== id) reorder(dragId, id);
-    });
-  });
-}
-
-function selectTask(id) {
-  state.selectedId = id;
-  document.querySelectorAll(".grid-row").forEach((r) =>
-    r.classList.toggle("selected", Number(r.dataset.id) === id));
-  document.querySelectorAll(".chart-grid-row").forEach((r) => r.classList.remove("selected"));
-  const idx = state.flat.findIndex((t) => t.id === id);
-  const rows = document.querySelectorAll(".chart-grid-row");
-  if (rows[idx]) rows[idx].classList.add("selected");
-}
-
-async function toggleCollapse(id) {
-  const t = state.byId[id];
-  t.collapsed = !t.collapsed;
-  await api.send("PUT", `/api/tasks/${id}`, { collapsed: t.collapsed });
-  render();
-}
-
-// ドロップ先の直後に移動（同じ親レベルへ）
-async function reorder(dragId, targetId) {
-  const target = state.byId[targetId];
-  const drag = state.byId[dragId];
-  drag.parent_id = target.parent_id;
-  // sort_order を振り直す：対象の直後
-  const siblings = state.flat.filter((t) => t.parent_id === target.parent_id && t.id !== dragId);
-  const items = [];
-  let order = 0;
-  for (const s of siblings) {
-    order++; items.push({ id: s.id, sort_order: order, parent_id: s.parent_id });
-    if (s.id === targetId) { order++; items.push({ id: dragId, sort_order: order, parent_id: target.parent_id }); }
-  }
-  await api.send("POST", "/api/tasks/reorder", { items });
-  await loadProject();
-}
-
-async function indentTask() {
-  if (!state.selectedId) return toast("タスクを選択してください");
-  const idx = state.flat.findIndex((t) => t.id === state.selectedId);
-  if (idx <= 0) return;
-  // 直前の同階層以上のタスクを親にする
-  const cur = state.flat[idx];
-  for (let i = idx - 1; i >= 0; i--) {
-    if (state.flat[i].depth === cur.depth) {
-      await api.send("PUT", `/api/tasks/${cur.id}`, { parent_id: state.flat[i].id });
-      await loadProject();
-      return;
-    }
-  }
-}
-
-async function outdentTask() {
-  if (!state.selectedId) return toast("タスクを選択してください");
-  const cur = state.byId[state.selectedId];
-  if (!cur.parent_id) return;
-  const parent = state.byId[cur.parent_id];
-  await api.send("PUT", `/api/tasks/${cur.id}`, { parent_id: parent.parent_id });
-  await loadProject();
-}
-
-/* ------------------------- タスク追加 ------------------------- */
-async function addTask(isMilestone) {
-  const today = fmt(new Date());
-  const body = {
-    name: isMilestone ? "新しいマイルストーン" : "新しいタスク",
-    start_date: today, end_date: today,
-    is_milestone: isMilestone, progress: 0,
-    color: isMilestone ? "#9b59b6" : "#4f86c6",
-  };
-  const t = await api.send("POST", `/api/projects/${state.projectId}/tasks`, body);
-  await loadProject();
-  selectTask(t.id);
-  openModal(t.id);
-}
-
-/* ------------------------- モーダル ------------------------- */
-function openModal(id) {
-  const t = state.byId[id];
-  if (!t) return;
-  state.editingId = id;
-  document.getElementById("f_name").value = t.name;
-  document.getElementById("f_assignee").value = t.assignee || "";
-  document.getElementById("f_start").value = t.start_date || "";
-  document.getElementById("f_end").value = t.end_date || "";
-  document.getElementById("f_progress").value = t.progress;
-  document.getElementById("f_prog_val").textContent = t.progress;
-  document.getElementById("f_color").value = t.color || "#4f86c6";
-  document.getElementById("f_milestone").checked = t.is_milestone;
-  document.getElementById("f_notes").value = t.notes || "";
-
-  const pre = document.getElementById("f_predecessor");
-  pre.innerHTML = '<option value="">なし</option>';
-  for (const o of state.tasks) {
-    if (o.id === id) continue;
-    const opt = document.createElement("option");
-    opt.value = o.id; opt.textContent = o.name;
-    if (o.id === t.predecessor_id) opt.selected = true;
-    pre.appendChild(opt);
-  }
-  document.getElementById("modal").classList.remove("hidden");
-}
-
-function closeModal() {
-  document.getElementById("modal").classList.add("hidden");
-  state.editingId = null;
-}
-
-async function saveModal() {
-  const id = state.editingId;
-  const body = {
-    name: document.getElementById("f_name").value,
-    assignee: document.getElementById("f_assignee").value,
-    start_date: document.getElementById("f_start").value,
-    end_date: document.getElementById("f_end").value,
-    progress: Number(document.getElementById("f_progress").value),
-    color: document.getElementById("f_color").value,
-    is_milestone: document.getElementById("f_milestone").checked,
-    notes: document.getElementById("f_notes").value,
-    predecessor_id: document.getElementById("f_predecessor").value || null,
-  };
-  await api.send("PUT", `/api/tasks/${id}`, body);
-  closeModal();
-  await loadProject();
-}
-
-async function deleteFromModal() {
-  if (!confirm("このタスクを削除しますか？（子タスクも削除されます）")) return;
-  await api.send("DELETE", `/api/tasks/${state.editingId}`);
-  closeModal();
-  state.selectedId = null;
-  await loadProject();
-}
-
-function bindModal() {
-  document.getElementById("modalSave").onclick = saveModal;
-  document.getElementById("modalCancel").onclick = closeModal;
-  document.getElementById("modalDelete").onclick = deleteFromModal;
-  document.getElementById("f_progress").oninput = (e) =>
-    (document.getElementById("f_prog_val").textContent = e.target.value);
-  document.getElementById("modal").addEventListener("click", (e) => {
-    if (e.target.id === "modal") closeModal();
-  });
-}
-
-/* ------------------------- ツールバー ------------------------- */
-function bindToolbar() {
-  document.getElementById("projectSelect").onchange = async (e) => {
-    state.projectId = Number(e.target.value);
-    state.selectedId = null;
-    await loadProject();
-  };
-  document.getElementById("newProjectBtn").onclick = async () => {
-    const name = prompt("プロジェクト名", "新規プロジェクト");
-    if (name === null) return;
-    const p = await api.send("POST", "/api/projects", { name });
-    state.projects.push(p);
-    state.projectId = p.id;
-    fillProjectSelect();
-    await loadProject();
-  };
-  document.getElementById("renameProjectBtn").onclick = async () => {
-    const cur = state.projects.find((p) => p.id === state.projectId);
-    const name = prompt("新しいプロジェクト名", cur ? cur.name : "");
-    if (!name) return;
-    await api.send("PUT", `/api/projects/${state.projectId}`, { name });
-    cur.name = name;
-    fillProjectSelect();
-  };
-  document.getElementById("deleteProjectBtn").onclick = async () => {
-    if (state.projects.length <= 1) return toast("最後のプロジェクトは削除できません");
-    if (!confirm("このプロジェクトを削除しますか？")) return;
-    await api.send("DELETE", `/api/projects/${state.projectId}`);
-    state.projects = state.projects.filter((p) => p.id !== state.projectId);
-    state.projectId = state.projects[0].id;
-    fillProjectSelect();
-    await loadProject();
-  };
-
-  document.getElementById("addTaskBtn").onclick = () => addTask(false);
-  document.getElementById("addMilestoneBtn").onclick = () => addTask(true);
-  document.getElementById("indentBtn").onclick = indentTask;
-  document.getElementById("outdentBtn").onclick = outdentTask;
-
-  document.getElementById("scaleSelect").onchange = (e) => {
-    state.scale = e.target.value;
-    render();
-  };
-  document.getElementById("todayBtn").onclick = () => {
-    const today = new Date(); today.setHours(0, 0, 0, 0);
-    const x = dayDiff(today, state.rangeStart) * state.dayWidth;
-    document.getElementById("chartBody").scrollLeft = x - 200;
-  };
-
-  document.getElementById("exportCsvBtn").onclick = () =>
-    (window.location = `/api/projects/${state.projectId}/export.csv`);
-  document.getElementById("exportJsonBtn").onclick = async () => {
-    const data = await api.get(`/api/projects/${state.projectId}/export.json`);
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `gantt_${state.projectId}.json`;
-    a.click();
-  };
-  document.getElementById("importBtn").onclick = () =>
-    document.getElementById("importFile").click();
-  document.getElementById("importFile").onchange = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    const text = await file.text();
-    const data = JSON.parse(text);
-    const res = await api.send("POST", "/api/projects/import", data);
-    state.projects = await api.get("/api/projects");
-    state.projectId = res.id;
-    fillProjectSelect();
-    await loadProject();
-    toast("インポートしました");
-    e.target.value = "";
-  };
-}
-
-/* ------------------------- スプリッター ------------------------- */
-function bindSplitter() {
-  const sp = document.getElementById("splitter");
-  sp.addEventListener("mousedown", (e) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--grid-w"));
-    const onMove = (ev) => {
-      const w = Math.max(240, Math.min(900, startW + (ev.clientX - startX)));
-      document.documentElement.style.setProperty("--grid-w", w + "px");
-    };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-    };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-  });
-}
-
-/* ------------------------- スクロール同期 ------------------------- */
-function bindScrollSync() {
-  const chartBody = document.getElementById("chartBody");
-  const header = document.getElementById("chartHeader");
-  const gridBody = document.getElementById("gridBody");
-  chartBody.addEventListener("scroll", () => {
-    const inner = header.querySelector(".tl-inner");
-    if (inner) inner.style.transform = `translateX(${-chartBody.scrollLeft}px)`;
-    const rows = gridBody.querySelector(".grid-rows");
-    if (rows) rows.style.transform = `translateY(${-chartBody.scrollTop}px)`;
-  });
-}
-
-/* ------------------------- ユーティリティ ------------------------- */
-function escapeHtml(s) {
-  return String(s || "").replace(/[&<>"']/g, (c) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  bindTabs();
+  bindStatic();
+  bindProfileModal();
+  await loadDashboard();
+  setInterval(() => {
+    if (state.tab === "dashboard") loadDashboard();
+  }, 30000);
 }
 
 document.addEventListener("DOMContentLoaded", boot);
